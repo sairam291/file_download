@@ -1,6 +1,6 @@
 package com.example.FbilFileDownloader.services;
 
-import com.example.FbilFileDownloader.Contants;
+
 import com.example.FbilFileDownloader.constants.WebsiteQueries;
 import com.example.FbilFileDownloader.dto.BenchmarkFileNameAndLocationDto;
 import com.example.FbilFileDownloader.dto.DownloadPreparationResult;
@@ -45,13 +45,14 @@ public class FileServiceImpl {
     private static final String MM_SWAP_WORKING_ACTUAL_NAME = "MM_SWAP_WORKING_FILE";
     private static final List<String> SORR_BUCKETS = Arrays.asList("1200", "1215", "1230");
     private static final List<String> MIFOR_TENORS = Arrays.asList("1M", "2M", "3M", "6M", "12M", "ON");
+    private static final String MIBOR_OIS_CURVE_BENCHMARK = "MIBOR OIS CURVE";
 
     private final NamedParameterJdbcTemplate jdbcTemplate;
 
     private static final List<DatePattern> DATE_PATTERNS = Arrays.asList(
             new DatePattern(Pattern.compile("^\\d{2}-[A-Za-z]{3}-\\d{2}"), DateTimeFormatter.ofPattern("dd-MMM-yy", Locale.ENGLISH)),
             new DatePattern(Pattern.compile("^\\d{2}-[A-Za-z]{3}-\\d{4}"), DateTimeFormatter.ofPattern("dd-MMM-yyyy", Locale.ENGLISH)),
-            new DatePattern(Pattern.compile("^\\d{2}_(0[1-9]|1[0-2])_\\d{4}"), DateTimeFormatter.ofPattern("dd_MM_yyyy")),
+            new DatePattern(Pattern.compile("^\\d{2}_(0[1-9]|1[0-2])_\\d{4}"), DateTimeFormatter.ofPattern("dd_MM_yyyy"), true),
             new DatePattern(Pattern.compile("^\\d{2}_(0[1-9]|1[0-2])_\\d{2}"), DateTimeFormatter.ofPattern("dd_MM_yy")),
             new DatePattern(Pattern.compile("^\\d{2}[A-Za-z]{3}\\d{2}"), DateTimeFormatter.ofPattern("ddMMMyy", Locale.ENGLISH)),
             new DatePattern(Pattern.compile("^\\d{2}[A-Za-z]{3}\\d{4}"), DateTimeFormatter.ofPattern("ddMMMyyyy", Locale.ENGLISH)),
@@ -104,7 +105,7 @@ public class FileServiceImpl {
 
                 FileStatusResponse fileStatusResponse = buildStatus(configuration.getFileLocation(), configuredFileName);
                 String lookupFileName = resolveLookupFileName(configuredFileName, longName);
-                Optional<File> matchedFile = findLatestFile(configuration.getFileLocation(), lookupFileName, uploadDate);
+                Optional<File> matchedFile = findLatestFile(configuration.getFileLocation(), lookupFileName, uploadDate, longName);
 
                 if (matchedFile.isPresent()) {
                     File file = matchedFile.get();
@@ -157,7 +158,12 @@ public class FileServiceImpl {
         return locationKey + "|" + fileNameKey;
     }
 
-    public Optional<File> findLatestFile(String directoryPath, String configuredFileName, LocalDate targetDate) {
+    public Optional<File> findLatestFile(String directoryPath, String configuredFileName,
+                                         LocalDate targetDate) {
+        return findLatestFile(directoryPath, configuredFileName, targetDate, null);
+    }
+
+    public Optional<File> findLatestFile(String directoryPath, String configuredFileName, LocalDate targetDate, String longName) {
         if (!StringUtils.hasText(directoryPath) || !StringUtils.hasText(configuredFileName)) {
             return Optional.empty();
         }
@@ -173,7 +179,7 @@ public class FileServiceImpl {
         }
 
         return Arrays.stream(files)
-                .filter(file -> matchesConfiguredFile(file, configuredFileName, targetDate))
+                .filter(file -> matchesConfiguredFile(file, configuredFileName, targetDate, longName))
                 .max(Comparator.comparingLong(File::lastModified));
     }
 
@@ -252,6 +258,10 @@ public class FileServiceImpl {
     }
 
     boolean matchesConfiguredFile(File file, String configuredFileName, LocalDate targetDate) {
+        return matchesConfiguredFile(file, configuredFileName, targetDate, null);
+    }
+
+    boolean matchesConfiguredFile(File file, String configuredFileName, LocalDate targetDate, String longName) {
         String actualFileName = file.getName();
 
         String expectedExtension = getExtension(configuredFileName);
@@ -267,7 +277,8 @@ public class FileServiceImpl {
             return false;
         }
 
-        Optional<LocalDate> dateInFileName = extractLeadingDate(remainingName.get());
+        boolean preferTwoDigitYear = isMiborOisCurveBenchmark(longName);
+        Optional<LocalDate> dateInFileName = extractLeadingDate(remainingName.get(), preferTwoDigitYear);
         return dateInFileName.isPresent() && targetDate.equals(dateInFileName.get());
     }
 
@@ -286,12 +297,17 @@ public class FileServiceImpl {
     }
 
     Optional<LocalDate> extractLeadingDate(String value) {
+        return extractLeadingDate(value, false);
+    }
+
+    Optional<LocalDate> extractLeadingDate(String value, boolean preferTwoDigitYear) {
+
         if (!StringUtils.hasText(value)) {
             return Optional.empty();
         }
 
         String candidate = trimLeadingSeparators(value);
-        Optional<LocalDate> date = parseLeadingDate(candidate, value);
+        Optional<LocalDate> date = parseLeadingDate(candidate, value, preferTwoDigitYear);
         if (date.isPresent()) {
             return date;
         }
@@ -300,11 +316,16 @@ public class FileServiceImpl {
         if (candidateAfterIntradayToken.equals(candidate)) {
             return Optional.empty();
         }
-        return parseLeadingDate(candidateAfterIntradayToken, value);
+        return parseLeadingDate(candidateAfterIntradayToken, value, preferTwoDigitYear);
     }
 
-    private Optional<LocalDate> parseLeadingDate(String candidate, String originalValue) {
+    private Optional<LocalDate> parseLeadingDate(String candidate, String originalValue, boolean preferTwoDigitYear) {
+
         for (DatePattern datePattern : DATE_PATTERNS) {
+            if (preferTwoDigitYear && datePattern.isSkipWhenPreferTwoDigitYear()) {
+                continue;
+            }
+
             Matcher matcher = datePattern.getPattern().matcher(candidate);
             if (!matcher.find()) {
                 continue;
@@ -457,13 +478,27 @@ public class FileServiceImpl {
         return StringUtils.hasText(longName) && ADJUSTED_MIFOR_BENCHMARK.equalsIgnoreCase(longName.trim());
     }
 
+    private boolean isMiborOisCurveBenchmark(String longName) {
+        return StringUtils.hasText(longName)
+                && MIBOR_OIS_CURVE_BENCHMARK.equalsIgnoreCase(longName.trim());
+    }
+
     private static class DatePattern {
         private final Pattern pattern;
         private final DateTimeFormatter formatter;
+        private final boolean skipWhenPreferTwoDigitYear;
 
         private DatePattern(Pattern pattern, DateTimeFormatter formatter) {
             this.pattern = pattern;
             this.formatter = formatter;
+            this.skipWhenPreferTwoDigitYear = false;
+        }
+
+        private DatePattern(Pattern pattern, DateTimeFormatter formatter,
+                            boolean skipWhenPreferTwoDigitYear) {       // ← NEW ctor
+            this.pattern = pattern;
+            this.formatter = formatter;
+            this.skipWhenPreferTwoDigitYear = skipWhenPreferTwoDigitYear;
         }
 
         private Pattern getPattern() {
@@ -473,5 +508,7 @@ public class FileServiceImpl {
         private DateTimeFormatter getFormatter() {
             return formatter;
         }
+
+        private boolean isSkipWhenPreferTwoDigitYear() { return skipWhenPreferTwoDigitYear; }
     }
 }
