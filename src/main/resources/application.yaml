@@ -1,0 +1,18 @@
+spring:
+  application:
+    name: FbilFileDownloader
+
+
+
+  datasource:
+    url: jdbc:postgresql://localhost:5432/fbil_wasdm?stringtype=unspecified
+    username: postgres
+    password: root
+
+
+
+  mvc:
+    pathmatch:
+      matching-strategy: ant_path_matcher
+server:
+  port: 5000
